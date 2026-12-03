@@ -1,0 +1,22 @@
+target/
+__pycache__/
+*.pyc
+*.bak
+
+# Official suite / harness leftovers
+work/
+_tmp/
+testsuite.dir/
+testsuite.log
+sed.out
+*.log
+
+# Leftovers from running the GNU suite inside the source tree. The tests
+# create these at runtime (regex-max-int.sh makes a 2 GiB sparse "input"),
+# so never commit them. GitHub rejects files over 100 MB.
+/tests/gnu_sed_testsuite/input
+/tests/gnu_sed_testsuite/err1
+/tests/gnu_sed_testsuite/exp-out
+/tests/gnu_sed_testsuite/out
+/tests/gnu_sed_testsuite/exp-gnu
+/tests/gnu_sed_testsuite/out-gnu

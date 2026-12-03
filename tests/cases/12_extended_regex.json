@@ -1,0 +1,9 @@
+{
+  "args": [
+    "-E",
+    "s/f+/X/"
+  ],
+  "stdin": "fffoo\n",
+  "expect_exit": 0,
+  "expect_stdout": "Xoo\n"
+}

@@ -1,0 +1,9 @@
+{
+  "args": [
+    "-n",
+    "s/z/Z/p"
+  ],
+  "stdin": "abc\n",
+  "expect_exit": 0,
+  "expect_stdout": ""
+}

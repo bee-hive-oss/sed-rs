@@ -1,0 +1,8 @@
+{
+  "args": [
+    "1d"
+  ],
+  "stdin": "a\nb\n",
+  "expect_exit": 0,
+  "expect_stdout": "b\n"
+}

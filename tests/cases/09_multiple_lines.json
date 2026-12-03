@@ -1,0 +1,8 @@
+{
+  "args": [
+    "s/x/y/g"
+  ],
+  "stdin": "xx\nx\n",
+  "expect_exit": 0,
+  "expect_stdout": "yy\ny\n"
+}

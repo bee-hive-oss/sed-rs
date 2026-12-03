@@ -1,0 +1,10 @@
+{
+  "args": [
+    "--version"
+  ],
+  "expect_exit": 0,
+  "stdout_contains": [
+    "sed (GNU sed) 4.10",
+    "bug-sed@gnu.org"
+  ]
+}

@@ -1,0 +1,11 @@
+{
+  "args": [
+    "-e",
+    "s/a/A/",
+    "-e",
+    "s/b/B/"
+  ],
+  "stdin": "ab\n",
+  "expect_exit": 0,
+  "expect_stdout": "AB\n"
+}

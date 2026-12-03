@@ -1,0 +1,11 @@
+1s/A/x/i
+2s/A/x/I
+
+# s// followed by '}'
+3{s/./x/}
+# s// followed by '#'
+4s/./x/#
+# s// followed by ';'
+5s/./x/;
+# s// followed by '\n
+6s/./x/

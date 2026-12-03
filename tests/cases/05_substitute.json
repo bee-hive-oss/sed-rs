@@ -1,0 +1,8 @@
+{
+  "args": [
+    "s/foo/bar/"
+  ],
+  "stdin": "foo\n",
+  "expect_exit": 0,
+  "expect_stdout": "bar\n"
+}
