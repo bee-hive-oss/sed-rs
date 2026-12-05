@@ -16,3 +16,8 @@ tool = "sed (GNU sed) 4.10"
 [github_ci.counts]
 GNU_SELFCHECK = { total = 74, min = 60 }
 GNU_TESTSUITE = { total = 74, min = 0 }
+
+[site]
+description = "A planned Rust port of GNU sed."
+upstream = "GNU sed 4.10"
+status = "planned"
