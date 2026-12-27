@@ -1,5 +1,13 @@
 # sed-rs
 
+[![CI](https://img.shields.io/github/actions/workflow/status/bee-hive-oss/sed-rs/.github/workflows/ci.yml?branch=main&label=CI)](https://github.com/bee-hive-oss/sed-rs/blob/main/.github/workflows/ci.yml)
+[![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
+[![2/74](https://img.shields.io/badge/official_suite-2%2F74-yellow)](SCOREBOARD.md)
+
+Part of [Bee Hive OSS](https://beehive-oss.pages.dev).
+
+sed-rs is a faithful Rust port of GNU sed 4.10. The current official-suite score is 2/74. The full history is in [SCOREBOARD.md](SCOREBOARD.md).
+
 A faithful Rust port of [GNU sed](https://www.gnu.org/software/sed/) 4.10.
 The program is meant to match GNU sed: the same messages, exit codes, and
 files written. It does not add features beyond that port.
