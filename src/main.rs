@@ -1,12 +1,18 @@
 //! Faithful Rust port of GNU sed 4.10.
 //!
-//! This stub handles `--help` and `--version` only. Later commits fill in
-//! option parsing and the rest of the tool.
+//! `--help` and `--version` match GNU sed 4.10. In-place editing (`-i`)
+//! is implemented with a checked metadata query: if inspecting the open
+//! input file fails, the edit stops and the original file is left unchanged.
+//! Other invocations are still a stub and exit 2.
+
+use std::ffi::OsString;
+use std::fs::{self, File, Metadata, OpenOptions};
+use std::io::{self, Read, Write};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
 
 fn program_name() -> String {
-    std::env::args()
-        .next()
-        .unwrap_or_else(|| "sed".to_string())
+    std::env::args().next().unwrap_or_else(|| "sed".to_string())
 }
 
 fn version_text() -> &'static str {
@@ -28,12 +34,15 @@ fn main() {
         print!("{}", version_text());
         return;
     }
-    // Not yet a full implementation. Exit 2 so the official suite records a
-    // failure rather than a false pass.
     let name = std::path::Path::new(&prog)
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("sed");
+    if let Some(code) = run_in_place_if_requested(&args, name) {
+        std::process::exit(code);
+    }
+    // Not yet a full implementation. Exit 2 so the official suite records a
+    // failure rather than a false pass.
     if args.len() > 1 {
         eprintln!("{name}: Try '{name} --help' for more information.");
         std::process::exit(2);
@@ -41,9 +50,611 @@ fn main() {
     std::process::exit(2);
 }
 
+/// Metadata lookup for an already opened input file.
+///
+/// Production uses `File::metadata`, which calls fstat on that descriptor.
+/// Tests inject a failure so a later file cannot reuse an earlier file's metadata.
+trait InputMetadata {
+    fn metadata_of(&mut self, file: &File) -> io::Result<Metadata>;
+}
+
+struct RealInputMetadata;
+
+impl InputMetadata for RealInputMetadata {
+    fn metadata_of(&mut self, file: &File) -> io::Result<Metadata> {
+        file.metadata()
+    }
+}
+
+#[derive(Debug)]
+struct InPlaceRequest {
+    quiet: bool,
+    suffix: Option<OsString>,
+    scripts: Vec<String>,
+    files: Vec<OsString>,
+}
+
+fn run_in_place_if_requested(args: &[String], name: &str) -> Option<i32> {
+    let parsed = match parse_in_place(args) {
+        Ok(None) => return None,
+        Ok(Some(req)) => req,
+        Err(msg) => {
+            eprintln!("{name}: {msg}");
+            return Some(1);
+        }
+    };
+    Some(execute_in_place(&parsed, name, &mut RealInputMetadata))
+}
+
+fn parse_in_place(args: &[String]) -> Result<Option<InPlaceRequest>, String> {
+    let mut quiet = false;
+    let mut suffix: Option<OsString> = None;
+    let mut in_place = false;
+    let mut scripts: Vec<String> = Vec::new();
+    let mut files: Vec<OsString> = Vec::new();
+    let mut saw_script_option = false;
+    let mut end_opts = false;
+    let mut i = 1;
+    while i < args.len() {
+        let arg = &args[i];
+        if end_opts || !arg.starts_with('-') || arg == "-" {
+            if !saw_script_option && scripts.is_empty() {
+                scripts.push(arg.clone());
+            } else {
+                files.push(OsString::from(arg));
+            }
+            i += 1;
+            continue;
+        }
+        if arg == "--" {
+            end_opts = true;
+            i += 1;
+            continue;
+        }
+        if arg == "-n" || arg == "--quiet" || arg == "--silent" {
+            quiet = true;
+            i += 1;
+            continue;
+        }
+        if arg == "-e" || arg == "--expression" {
+            i += 1;
+            let Some(script) = args.get(i) else {
+                return Err("option requires an argument -- 'e'".to_string());
+            };
+            scripts.push(script.clone());
+            saw_script_option = true;
+            i += 1;
+            continue;
+        }
+        if let Some(script) = arg.strip_prefix("--expression=") {
+            scripts.push(script.to_string());
+            saw_script_option = true;
+            i += 1;
+            continue;
+        }
+        if let Some(script) = arg.strip_prefix("-e") {
+            scripts.push(script.to_string());
+            saw_script_option = true;
+            i += 1;
+            continue;
+        }
+        if arg == "--in-place" {
+            in_place = true;
+            suffix = Some(OsString::new());
+            i += 1;
+            continue;
+        }
+        if let Some(rest) = arg.strip_prefix("--in-place=") {
+            in_place = true;
+            suffix = Some(OsString::from(rest));
+            i += 1;
+            continue;
+        }
+        if let Some(cluster) = arg.strip_prefix('-')
+            && !cluster.starts_with('-')
+            && cluster.contains('i')
+        {
+            let (before, after) = cluster.split_once('i').unwrap_or((cluster, ""));
+            if before.chars().all(|c| c == 'n') {
+                if before.contains('n') {
+                    quiet = true;
+                }
+                in_place = true;
+                suffix = Some(OsString::from(after));
+                i += 1;
+                continue;
+            }
+        }
+        // Unknown option: if this invocation is not in-place, leave the stub path alone.
+        // If we already saw -i, treat it as an error.
+        if in_place {
+            return Err(format!("invalid option -- '{arg}'"));
+        }
+        return Ok(None);
+    }
+    if !in_place {
+        return Ok(None);
+    }
+    if scripts.is_empty() {
+        return Err("missing script".to_string());
+    }
+    Ok(Some(InPlaceRequest {
+        quiet,
+        suffix,
+        scripts,
+        files,
+    }))
+}
+
+fn execute_in_place(req: &InPlaceRequest, name: &str, meta: &mut dyn InputMetadata) -> i32 {
+    if req.files.is_empty() {
+        eprintln!("{name}: no input files");
+        return 1;
+    }
+    let script = req.scripts.join("\n");
+    let program = match parse_program(&script) {
+        Ok(p) => p,
+        Err(msg) => {
+            eprintln!("{name}: {msg}");
+            return 1;
+        }
+    };
+    let mut status = 0;
+    for file in &req.files {
+        let path = PathBuf::from(file);
+        match edit_one_file(&path, &program, req.quiet, req.suffix.as_ref(), meta) {
+            Ok(()) => {}
+            Err(err) => {
+                eprintln!("{name}: {err}");
+                status = err.exit_code();
+                if err.stop_all() {
+                    break;
+                }
+            }
+        }
+    }
+    status
+}
+
+#[derive(Debug)]
+struct EditError {
+    message: String,
+    code: i32,
+    stop: bool,
+}
+
+impl EditError {
+    fn new(message: String, code: i32, stop: bool) -> Self {
+        Self {
+            message,
+            code,
+            stop,
+        }
+    }
+
+    fn exit_code(&self) -> i32 {
+        self.code
+    }
+
+    fn stop_all(&self) -> bool {
+        self.stop
+    }
+}
+
+impl std::fmt::Display for EditError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+fn edit_one_file(
+    path: &Path,
+    program: &[Command],
+    quiet: bool,
+    suffix: Option<&OsString>,
+    meta_src: &mut dyn InputMetadata,
+) -> Result<(), EditError> {
+    let mut input = File::open(path).map_err(|e| {
+        EditError::new(
+            format!("can't read {}: {}", path.display(), io_message(&e)),
+            2,
+            false,
+        )
+    })?;
+    // Check fstat on this descriptor. Do not keep metadata from a previous file.
+    let meta = meta_src.metadata_of(&input).map_err(|e| {
+        EditError::new(
+            format!(
+                "failed to inspect {}: {}; in-place edit aborted",
+                path.display(),
+                io_message(&e)
+            ),
+            4,
+            true,
+        )
+    })?;
+    if !meta.file_type().is_file() {
+        return Err(EditError::new(
+            format!("couldn't edit {}: not a regular file", path.display()),
+            4,
+            false,
+        ));
+    }
+    let mut data = Vec::new();
+    input.read_to_end(&mut data).map_err(|e| {
+        EditError::new(
+            format!("read error on {}: {}", path.display(), io_message(&e)),
+            4,
+            true,
+        )
+    })?;
+    let output =
+        apply_program(program, &data, quiet).map_err(|msg| EditError::new(msg, 1, true))?;
+
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let tmp = unique_temp_path(dir, path);
+    let write_result = write_replacement(&tmp, &output, &meta);
+    if let Err(e) = write_result {
+        let _ = fs::remove_file(&tmp);
+        return Err(EditError::new(
+            format!(
+                "couldn't write replacement for {}: {}",
+                path.display(),
+                io_message(&e)
+            ),
+            4,
+            true,
+        ));
+    }
+
+    if let Some(suf) = suffix
+        && !suf.is_empty()
+    {
+        let mut backup = path.as_os_str().to_os_string();
+        backup.push(suf);
+        if let Err(e) = fs::rename(path, PathBuf::from(backup)) {
+            let _ = fs::remove_file(&tmp);
+            return Err(EditError::new(
+                format!(
+                    "couldn't create backup for {}: {}",
+                    path.display(),
+                    io_message(&e)
+                ),
+                4,
+                true,
+            ));
+        }
+    }
+
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(EditError::new(
+            format!(
+                "couldn't rename replacement for {}: {}",
+                path.display(),
+                io_message(&e)
+            ),
+            4,
+            true,
+        ));
+    }
+    Ok(())
+}
+
+fn write_replacement(tmp: &Path, output: &[u8], meta: &Metadata) -> io::Result<()> {
+    let mut file = OpenOptions::new().write(true).create_new(true).open(tmp)?;
+    file.write_all(output)?;
+    file.flush()?;
+    let mode = meta.mode() & 0o7777;
+    fs::set_permissions(tmp, fs::Permissions::from_mode(mode))?;
+    // Preserve owner when the process is allowed to. A failure here is not a
+    // metadata-query failure; the mode still comes from this file's own fstat.
+    let _ = std::os::unix::fs::chown(tmp, Some(meta.uid()), Some(meta.gid()));
+    Ok(())
+}
+
+fn unique_temp_path(dir: &Path, path: &Path) -> PathBuf {
+    let base = path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "sed".to_string());
+    let pid = std::process::id();
+    for n in 0..1000 {
+        let candidate = dir.join(format!(".{base}.sed-rs-{pid}-{n}"));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    dir.join(format!(".{base}.sed-rs-{pid}-x"))
+}
+
+fn io_message(err: &io::Error) -> String {
+    let raw = err.to_string();
+    // std adds " (os error N)"; GNU prints the strerror text only.
+    if let Some(idx) = raw.find(" (os error ") {
+        raw[..idx].to_string()
+    } else {
+        raw
+    }
+}
+
+#[derive(Debug, Clone)]
+enum Address {
+    All,
+    Line(usize),
+    Last,
+}
+
+#[derive(Debug, Clone)]
+enum Command {
+    Print(Address),
+    Delete(Address),
+    LineNumber(Address),
+    Quit(Address),
+    Substitute {
+        address: Address,
+        pattern: Vec<u8>,
+        replacement: Vec<u8>,
+        global: bool,
+        print: bool,
+    },
+}
+
+fn parse_program(script: &str) -> Result<Vec<Command>, String> {
+    let bytes = script.as_bytes();
+    let mut i = 0;
+    let mut cmds = Vec::new();
+    while i < bytes.len() {
+        while i < bytes.len()
+            && (bytes[i] == b';' || bytes[i] == b'\n' || bytes[i] == b' ' || bytes[i] == b'\t')
+        {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let address = parse_address(bytes, &mut i)?;
+        while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t') {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            return Err("missing command".to_string());
+        }
+        let cmd = bytes[i];
+        i += 1;
+        match cmd {
+            b'p' => cmds.push(Command::Print(address)),
+            b'd' => cmds.push(Command::Delete(address)),
+            b'=' => cmds.push(Command::LineNumber(address)),
+            b'q' => cmds.push(Command::Quit(address)),
+            b's' => cmds.push(parse_substitute(bytes, &mut i, address)?),
+            other => {
+                return Err(format!("unsupported command '{}'", other as char));
+            }
+        }
+    }
+    Ok(cmds)
+}
+
+fn parse_address(bytes: &[u8], i: &mut usize) -> Result<Address, String> {
+    if *i >= bytes.len() {
+        return Ok(Address::All);
+    }
+    if bytes[*i] == b'$' {
+        *i += 1;
+        return Ok(Address::Last);
+    }
+    if bytes[*i].is_ascii_digit() {
+        let start = *i;
+        while *i < bytes.len() && bytes[*i].is_ascii_digit() {
+            *i += 1;
+        }
+        let text = std::str::from_utf8(&bytes[start..*i]).unwrap_or("0");
+        let n: usize = text.parse().map_err(|_| "invalid address".to_string())?;
+        return Ok(Address::Line(n));
+    }
+    Ok(Address::All)
+}
+
+fn parse_substitute(bytes: &[u8], i: &mut usize, address: Address) -> Result<Command, String> {
+    if *i >= bytes.len() {
+        return Err("unterminated 's' command".to_string());
+    }
+    let delim = bytes[*i];
+    *i += 1;
+    let pattern = read_until_delim(bytes, i, delim)?;
+    let replacement = read_until_delim(bytes, i, delim)?;
+    let mut global = false;
+    let mut print = false;
+    while *i < bytes.len() {
+        match bytes[*i] {
+            b'g' => global = true,
+            b'p' => print = true,
+            b';' | b'\n' => break,
+            b' ' | b'\t' => {}
+            other => return Err(format!("unknown option to 's': {}", other as char)),
+        }
+        *i += 1;
+    }
+    if pattern.is_empty() {
+        return Err("empty regular expression".to_string());
+    }
+    Ok(Command::Substitute {
+        address,
+        pattern,
+        replacement,
+        global,
+        print,
+    })
+}
+
+fn read_until_delim(bytes: &[u8], i: &mut usize, delim: u8) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    while *i < bytes.len() {
+        let b = bytes[*i];
+        *i += 1;
+        if b == delim {
+            return Ok(out);
+        }
+        if b == b'\\' {
+            if *i >= bytes.len() {
+                return Err("unterminated 's' command".to_string());
+            }
+            let next = bytes[*i];
+            *i += 1;
+            if next == delim {
+                out.push(delim);
+            } else if next == b'n' {
+                out.push(b'\n');
+            } else {
+                out.push(next);
+            }
+            continue;
+        }
+        out.push(b);
+    }
+    Err("unterminated 's' command".to_string())
+}
+
+fn address_matches(address: &Address, line_no: usize, is_last: bool) -> bool {
+    match address {
+        Address::All => true,
+        Address::Line(n) => *n == line_no,
+        Address::Last => is_last,
+    }
+}
+
+fn split_records(data: &[u8]) -> Vec<(Vec<u8>, bool)> {
+    let mut lines = Vec::new();
+    let mut start = 0;
+    for (idx, b) in data.iter().enumerate() {
+        if *b == b'\n' {
+            lines.push((data[start..idx].to_vec(), true));
+            start = idx + 1;
+        }
+    }
+    if start < data.len() {
+        lines.push((data[start..].to_vec(), false));
+    }
+    lines
+}
+
+fn apply_program(program: &[Command], data: &[u8], quiet: bool) -> Result<Vec<u8>, String> {
+    let lines = split_records(data);
+    let mut out = Vec::new();
+    let mut quit = false;
+    for (idx, (line, had_nl)) in lines.iter().enumerate() {
+        if quit {
+            break;
+        }
+        let line_no = idx + 1;
+        let is_last = idx + 1 == lines.len();
+        let mut pattern = line.clone();
+        let mut deleted = false;
+        let mut printed_extra = false;
+        for cmd in program {
+            match cmd {
+                Command::Print(addr) => {
+                    if address_matches(addr, line_no, is_last) {
+                        out.extend_from_slice(&pattern);
+                        if *had_nl {
+                            out.push(b'\n');
+                        }
+                        printed_extra = true;
+                    }
+                }
+                Command::Delete(addr) => {
+                    if address_matches(addr, line_no, is_last) {
+                        deleted = true;
+                        break;
+                    }
+                }
+                Command::LineNumber(addr) => {
+                    if address_matches(addr, line_no, is_last) {
+                        out.extend_from_slice(line_no.to_string().as_bytes());
+                        out.push(b'\n');
+                    }
+                }
+                Command::Quit(addr) => {
+                    if address_matches(addr, line_no, is_last) {
+                        quit = true;
+                        break;
+                    }
+                }
+                Command::Substitute {
+                    address,
+                    pattern: pat,
+                    replacement,
+                    global,
+                    print,
+                } => {
+                    if address_matches(address, line_no, is_last) {
+                        pattern = substitute(&pattern, pat, replacement, *global);
+                        if *print {
+                            out.extend_from_slice(&pattern);
+                            if *had_nl {
+                                out.push(b'\n');
+                            }
+                            printed_extra = true;
+                        }
+                    }
+                }
+            }
+        }
+        let _ = printed_extra;
+        if !deleted && !quiet {
+            out.extend_from_slice(&pattern);
+            if *had_nl {
+                out.push(b'\n');
+            }
+        }
+        if quit {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+fn substitute(line: &[u8], pattern: &[u8], replacement: &[u8], global: bool) -> Vec<u8> {
+    if pattern.is_empty() {
+        return line.to_vec();
+    }
+    let mut out = Vec::new();
+    let mut i = 0;
+    let mut replaced = false;
+    while i < line.len() {
+        if (!replaced || global) && line[i..].starts_with(pattern) {
+            append_replacement(&mut out, replacement, pattern);
+            i += pattern.len();
+            replaced = true;
+            continue;
+        }
+        out.push(line[i]);
+        i += 1;
+    }
+    out
+}
+
+fn append_replacement(out: &mut Vec<u8>, replacement: &[u8], matched: &[u8]) {
+    for &b in replacement {
+        if b == b'&' {
+            out.extend_from_slice(matched);
+        } else {
+            out.push(b);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT: AtomicU64 = AtomicU64::new(0);
 
     #[test]
     fn version_matches_sed_4_10() {
@@ -57,5 +668,122 @@ mod tests {
         let body = help_text();
         assert!(body.contains("--in-place"));
         assert!(body.contains("bug-sed@gnu.org"));
+    }
+
+    fn temp_dir() -> PathBuf {
+        let n = NEXT.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!("sed-rs-inplace-{}-{n}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    struct FailOnCall {
+        fail_on: usize,
+        calls: usize,
+    }
+
+    impl InputMetadata for FailOnCall {
+        fn metadata_of(&mut self, file: &File) -> io::Result<Metadata> {
+            self.calls += 1;
+            if self.calls == self.fail_on {
+                return Err(io::Error::other("injected fstat failure"));
+            }
+            file.metadata()
+        }
+    }
+
+    #[test]
+    fn in_place_substitute_rewrites_file() {
+        let dir = temp_dir();
+        let path = dir.join("one.txt");
+        fs::write(&path, b"foo\nbar\n").unwrap();
+        let req = InPlaceRequest {
+            quiet: false,
+            suffix: None,
+            scripts: vec!["s/foo/baz/".to_string()],
+            files: vec![path.clone().into_os_string()],
+        };
+        let code = execute_in_place(&req, "sed", &mut RealInputMetadata);
+        assert_eq!(code, 0);
+        assert_eq!(fs::read(&path).unwrap(), b"baz\nbar\n");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_metadata_on_later_file_aborts_and_leaves_that_file_unchanged() {
+        let dir = temp_dir();
+        let first = dir.join("first.txt");
+        let second = dir.join("second.txt");
+        fs::write(&first, b"alpha\n").unwrap();
+        fs::write(&second, b"beta\n").unwrap();
+        fs::set_permissions(&first, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::set_permissions(&second, fs::Permissions::from_mode(0o644)).unwrap();
+        let before = fs::read(&second).unwrap();
+        let mode_before = fs::metadata(&second).unwrap().permissions().mode() & 0o777;
+
+        let req = InPlaceRequest {
+            quiet: false,
+            suffix: None,
+            scripts: vec!["s/a/A/g".to_string()],
+            files: vec![
+                first.clone().into_os_string(),
+                second.clone().into_os_string(),
+            ],
+        };
+        let mut fault = FailOnCall {
+            fail_on: 2,
+            calls: 0,
+        };
+        let code = execute_in_place(&req, "sed", &mut fault);
+        assert_ne!(code, 0);
+        assert_eq!(fs::read(&second).unwrap(), before);
+        let mode_after = fs::metadata(&second).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode_after, mode_before);
+        // The first file was inspected successfully and may have been edited.
+        assert_eq!(fs::read(&first).unwrap(), b"AlphA\n");
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .filter(|n| n.to_string_lossy().contains("sed-rs-"))
+            .collect();
+        assert!(leftovers.is_empty(), "temporary replacement left behind");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_metadata_on_first_file_does_not_rewrite_it() {
+        let dir = temp_dir();
+        let path = dir.join("only.txt");
+        fs::write(&path, b"keep\n").unwrap();
+        let req = InPlaceRequest {
+            quiet: false,
+            suffix: None,
+            scripts: vec!["s/keep/gone/".to_string()],
+            files: vec![path.clone().into_os_string()],
+        };
+        let mut fault = FailOnCall {
+            fail_on: 1,
+            calls: 0,
+        };
+        let code = execute_in_place(&req, "sed", &mut fault);
+        assert_ne!(code, 0);
+        assert_eq!(fs::read(&path).unwrap(), b"keep\n");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_detects_in_place_and_ignores_other_invocations() {
+        let args = vec![
+            "sed".to_string(),
+            "-i".to_string(),
+            "s/a/b/".to_string(),
+            "file".to_string(),
+        ];
+        let parsed = parse_in_place(&args).unwrap().unwrap();
+        assert_eq!(parsed.scripts, vec!["s/a/b/".to_string()]);
+        assert_eq!(parsed.files, vec![OsString::from("file")]);
+
+        let stub = vec!["sed".to_string(), "s/foo/bar/".to_string()];
+        assert!(parse_in_place(&stub).unwrap().is_none());
     }
 }
