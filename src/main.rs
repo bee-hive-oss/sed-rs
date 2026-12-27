@@ -56,6 +56,9 @@ fn main() {
 /// Tests inject a failure so a later file cannot reuse an earlier file's metadata.
 trait InputMetadata {
     fn metadata_of(&mut self, file: &File) -> io::Result<Metadata>;
+    fn sync_replacement(&mut self, file: &File) -> io::Result<()>;
+    fn sync_directory(&mut self, dir: &Path) -> io::Result<()>;
+    fn rename_path(&mut self, from: &Path, to: &Path) -> io::Result<()>;
 }
 
 struct RealInputMetadata;
@@ -63,6 +66,19 @@ struct RealInputMetadata;
 impl InputMetadata for RealInputMetadata {
     fn metadata_of(&mut self, file: &File) -> io::Result<Metadata> {
         file.metadata()
+    }
+
+    fn sync_replacement(&mut self, file: &File) -> io::Result<()> {
+        file.sync_all()
+    }
+
+    fn sync_directory(&mut self, dir: &Path) -> io::Result<()> {
+        let dir_file = File::open(dir)?;
+        dir_file.sync_all()
+    }
+
+    fn rename_path(&mut self, from: &Path, to: &Path) -> io::Result<()> {
+        fs::rename(from, to)
     }
 }
 
@@ -296,7 +312,7 @@ fn edit_one_file(
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     let tmp = unique_temp_path(dir, path);
-    let write_result = write_replacement(&tmp, &output, &meta);
+    let write_result = write_replacement(&tmp, &output, &meta, meta_src);
     if let Err(e) = write_result {
         let _ = fs::remove_file(&tmp);
         return Err(EditError::new(
@@ -310,12 +326,28 @@ fn edit_one_file(
         ));
     }
 
+    // Sync the directory that will hold the rename before the rename commits.
+    if let Err(e) = meta_src.sync_directory(dir) {
+        let _ = fs::remove_file(&tmp);
+        return Err(EditError::new(
+            format!(
+                "couldn't sync directory for {}: {}; original left unchanged",
+                path.display(),
+                io_message(&e)
+            ),
+            4,
+            true,
+        ));
+    }
+
+    let mut backup_path: Option<PathBuf> = None;
     if let Some(suf) = suffix
         && !suf.is_empty()
     {
         let mut backup = path.as_os_str().to_os_string();
         backup.push(suf);
-        if let Err(e) = fs::rename(path, PathBuf::from(backup)) {
+        let backup = PathBuf::from(backup);
+        if let Err(e) = meta_src.rename_path(path, &backup) {
             let _ = fs::remove_file(&tmp);
             return Err(EditError::new(
                 format!(
@@ -327,10 +359,14 @@ fn edit_one_file(
                 true,
             ));
         }
+        backup_path = Some(backup);
     }
 
-    if let Err(e) = fs::rename(&tmp, path) {
+    if let Err(e) = meta_src.rename_path(&tmp, path) {
         let _ = fs::remove_file(&tmp);
+        if let Some(backup) = backup_path {
+            let _ = fs::rename(&backup, path);
+        }
         return Err(EditError::new(
             format!(
                 "couldn't rename replacement for {}: {}",
@@ -344,7 +380,12 @@ fn edit_one_file(
     Ok(())
 }
 
-fn write_replacement(tmp: &Path, output: &[u8], meta: &Metadata) -> io::Result<()> {
+fn write_replacement(
+    tmp: &Path,
+    output: &[u8],
+    meta: &Metadata,
+    sync: &mut dyn InputMetadata,
+) -> io::Result<()> {
     let mut file = OpenOptions::new().write(true).create_new(true).open(tmp)?;
     file.write_all(output)?;
     file.flush()?;
@@ -353,6 +394,8 @@ fn write_replacement(tmp: &Path, output: &[u8], meta: &Metadata) -> io::Result<(
     // Preserve owner when the process is allowed to. A failure here is not a
     // metadata-query failure; the mode still comes from this file's own fstat.
     let _ = std::os::unix::fs::chown(tmp, Some(meta.uid()), Some(meta.gid()));
+    // Flush the replacement to stable storage before it is renamed into place.
+    sync.sync_replacement(&file)?;
     Ok(())
 }
 
@@ -690,6 +733,130 @@ mod tests {
             }
             file.metadata()
         }
+
+        fn sync_replacement(&mut self, file: &File) -> io::Result<()> {
+            file.sync_all()
+        }
+
+        fn sync_directory(&mut self, dir: &Path) -> io::Result<()> {
+            File::open(dir)?.sync_all()
+        }
+
+        fn rename_path(&mut self, from: &Path, to: &Path) -> io::Result<()> {
+            fs::rename(from, to)
+        }
+    }
+
+    struct SyncLog {
+        events: Vec<&'static str>,
+        fail_file: bool,
+        fail_dir: bool,
+    }
+
+    impl InputMetadata for SyncLog {
+        fn metadata_of(&mut self, file: &File) -> io::Result<Metadata> {
+            file.metadata()
+        }
+
+        fn sync_replacement(&mut self, file: &File) -> io::Result<()> {
+            self.events.push("sync_file");
+            if self.fail_file {
+                return Err(io::Error::other("injected file sync failure"));
+            }
+            file.sync_all()
+        }
+
+        fn sync_directory(&mut self, dir: &Path) -> io::Result<()> {
+            self.events.push("sync_dir");
+            if self.fail_dir {
+                return Err(io::Error::other("injected directory sync failure"));
+            }
+            File::open(dir)?.sync_all()
+        }
+
+        fn rename_path(&mut self, from: &Path, to: &Path) -> io::Result<()> {
+            self.events.push("rename");
+            fs::rename(from, to)
+        }
+    }
+
+    #[test]
+    fn in_place_syncs_replacement_and_directory_before_rename() {
+        let dir = temp_dir();
+        let path = dir.join("durable.txt");
+        fs::write(&path, b"before\n").unwrap();
+        let req = InPlaceRequest {
+            quiet: false,
+            suffix: None,
+            scripts: vec!["s/before/after/".to_string()],
+            files: vec![path.clone().into_os_string()],
+        };
+        let mut log = SyncLog {
+            events: Vec::new(),
+            fail_file: false,
+            fail_dir: false,
+        };
+        let code = execute_in_place(&req, "sed", &mut log);
+        assert_eq!(code, 0);
+        assert_eq!(fs::read(&path).unwrap(), b"after\n");
+        let file_sync = log.events.iter().position(|e| *e == "sync_file");
+        let dir_sync = log.events.iter().position(|e| *e == "sync_dir");
+        let rename = log.events.iter().position(|e| *e == "rename");
+        assert!(file_sync.is_some(), "replacement file was not synced");
+        assert!(dir_sync.is_some(), "destination directory was not synced");
+        assert!(rename.is_some(), "replacement was not renamed");
+        assert!(file_sync < rename, "file sync must happen before rename");
+        assert!(
+            dir_sync < rename,
+            "directory sync must happen before rename"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn file_sync_failure_leaves_original_unchanged() {
+        let dir = temp_dir();
+        let path = dir.join("keep.txt");
+        fs::write(&path, b"original\n").unwrap();
+        let req = InPlaceRequest {
+            quiet: false,
+            suffix: None,
+            scripts: vec!["s/original/changed/".to_string()],
+            files: vec![path.clone().into_os_string()],
+        };
+        let mut log = SyncLog {
+            events: Vec::new(),
+            fail_file: true,
+            fail_dir: false,
+        };
+        let code = execute_in_place(&req, "sed", &mut log);
+        assert_ne!(code, 0);
+        assert_eq!(fs::read(&path).unwrap(), b"original\n");
+        assert!(!log.events.contains(&"rename"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn directory_sync_failure_leaves_original_unchanged() {
+        let dir = temp_dir();
+        let path = dir.join("keep.txt");
+        fs::write(&path, b"original\n").unwrap();
+        let req = InPlaceRequest {
+            quiet: false,
+            suffix: None,
+            scripts: vec!["s/original/changed/".to_string()],
+            files: vec![path.clone().into_os_string()],
+        };
+        let mut log = SyncLog {
+            events: Vec::new(),
+            fail_file: false,
+            fail_dir: true,
+        };
+        let code = execute_in_place(&req, "sed", &mut log);
+        assert_ne!(code, 0);
+        assert_eq!(fs::read(&path).unwrap(), b"original\n");
+        assert!(!log.events.contains(&"rename"));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
