@@ -194,6 +194,11 @@ fn parse_in_place(args: &[String]) -> Result<Option<InPlaceRequest>, String> {
     if scripts.is_empty() {
         return Err("missing script".to_string());
     }
+    if let Some(suffix) = suffix.as_ref().and_then(|s| s.to_str())
+        && suffix.contains(['*', '/'])
+    {
+        return Err(format!("unsupported backup suffix '{suffix}'"));
+    }
     Ok(Some(InPlaceRequest {
         quiet,
         suffix,
@@ -460,6 +465,9 @@ fn parse_program(script: &str) -> Result<Vec<Command>, String> {
             break;
         }
         let address = parse_address(bytes, &mut i)?;
+        if matches!(address, Address::Line(0)) {
+            return Err("invalid usage of line address 0".to_string());
+        }
         while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t') {
             i += 1;
         }
@@ -477,6 +485,12 @@ fn parse_program(script: &str) -> Result<Vec<Command>, String> {
             other => {
                 return Err(format!("unsupported command '{}'", other as char));
             }
+        }
+        while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t') {
+            i += 1;
+        }
+        if i < bytes.len() && bytes[i] != b';' && bytes[i] != b'\n' {
+            return Err("extra characters after command".to_string());
         }
     }
     Ok(cmds)
@@ -508,8 +522,10 @@ fn parse_substitute(bytes: &[u8], i: &mut usize, address: Address) -> Result<Com
     }
     let delim = bytes[*i];
     *i += 1;
-    let pattern = read_until_delim(bytes, i, delim)?;
-    let replacement = read_until_delim(bytes, i, delim)?;
+    // Matching is literal so far. Refuse what needs a regular expression, so
+    // -i does not report success for an edit it did not make.
+    let pattern = read_until_delim(bytes, i, delim, b".*[^$", b".*[]^$\\n")?;
+    let replacement = read_until_delim(bytes, i, delim, b"", b"\\n")?;
     let mut global = false;
     let mut print = false;
     while *i < bytes.len() {
@@ -534,7 +550,15 @@ fn parse_substitute(bytes: &[u8], i: &mut usize, address: Address) -> Result<Com
     })
 }
 
-fn read_until_delim(bytes: &[u8], i: &mut usize, delim: u8) -> Result<Vec<u8>, String> {
+/// Read up to `delim`. A plain byte in `special`, or an escape that is not in
+/// `escapes`, has a meaning this port does not support yet.
+fn read_until_delim(
+    bytes: &[u8],
+    i: &mut usize,
+    delim: u8,
+    special: &[u8],
+    escapes: &[u8],
+) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     while *i < bytes.len() {
         let b = bytes[*i];
@@ -550,12 +574,20 @@ fn read_until_delim(bytes: &[u8], i: &mut usize, delim: u8) -> Result<Vec<u8>, S
             *i += 1;
             if next == delim {
                 out.push(delim);
+            } else if !escapes.contains(&next) {
+                return Err(format!("unsupported escape '\\{}' in 's'", next as char));
             } else if next == b'n' {
                 out.push(b'\n');
             } else {
                 out.push(next);
             }
             continue;
+        }
+        if special.contains(&b) {
+            return Err(format!(
+                "unsupported regular expression character '{}' in 's'",
+                b as char
+            ));
         }
         out.push(b);
     }
@@ -589,6 +621,18 @@ fn apply_program(program: &[Command], data: &[u8], quiet: bool) -> Result<Vec<u8
     let lines = split_records(data);
     let mut out = Vec::new();
     let mut quit = false;
+    // The last line had no newline. GNU adds it only when more output follows.
+    let mut missing_newline = false;
+    let mut print_line = |out: &mut Vec<u8>, line: &[u8], newline: bool| {
+        if missing_newline {
+            out.push(b'\n');
+        }
+        out.extend_from_slice(line);
+        if newline {
+            out.push(b'\n');
+        }
+        missing_newline = !newline;
+    };
     for (idx, (line, had_nl)) in lines.iter().enumerate() {
         if quit {
             break;
@@ -597,16 +641,11 @@ fn apply_program(program: &[Command], data: &[u8], quiet: bool) -> Result<Vec<u8
         let is_last = idx + 1 == lines.len();
         let mut pattern = line.clone();
         let mut deleted = false;
-        let mut printed_extra = false;
         for cmd in program {
             match cmd {
                 Command::Print(addr) => {
                     if address_matches(addr, line_no, is_last) {
-                        out.extend_from_slice(&pattern);
-                        if *had_nl {
-                            out.push(b'\n');
-                        }
-                        printed_extra = true;
+                        print_line(&mut out, &pattern, *had_nl);
                     }
                 }
                 Command::Delete(addr) => {
@@ -617,8 +656,7 @@ fn apply_program(program: &[Command], data: &[u8], quiet: bool) -> Result<Vec<u8
                 }
                 Command::LineNumber(addr) => {
                     if address_matches(addr, line_no, is_last) {
-                        out.extend_from_slice(line_no.to_string().as_bytes());
-                        out.push(b'\n');
+                        print_line(&mut out, line_no.to_string().as_bytes(), true);
                     }
                 }
                 Command::Quit(addr) => {
@@ -635,24 +673,17 @@ fn apply_program(program: &[Command], data: &[u8], quiet: bool) -> Result<Vec<u8
                     print,
                 } => {
                     if address_matches(address, line_no, is_last) {
-                        pattern = substitute(&pattern, pat, replacement, *global);
-                        if *print {
-                            out.extend_from_slice(&pattern);
-                            if *had_nl {
-                                out.push(b'\n');
-                            }
-                            printed_extra = true;
+                        let replaced;
+                        (pattern, replaced) = substitute(&pattern, pat, replacement, *global);
+                        if *print && replaced {
+                            print_line(&mut out, &pattern, *had_nl);
                         }
                     }
                 }
             }
         }
-        let _ = printed_extra;
         if !deleted && !quiet {
-            out.extend_from_slice(&pattern);
-            if *had_nl {
-                out.push(b'\n');
-            }
+            print_line(&mut out, &pattern, *had_nl);
         }
         if quit {
             break;
@@ -661,9 +692,9 @@ fn apply_program(program: &[Command], data: &[u8], quiet: bool) -> Result<Vec<u8
     Ok(out)
 }
 
-fn substitute(line: &[u8], pattern: &[u8], replacement: &[u8], global: bool) -> Vec<u8> {
+fn substitute(line: &[u8], pattern: &[u8], replacement: &[u8], global: bool) -> (Vec<u8>, bool) {
     if pattern.is_empty() {
-        return line.to_vec();
+        return (line.to_vec(), false);
     }
     let mut out = Vec::new();
     let mut i = 0;
@@ -678,7 +709,7 @@ fn substitute(line: &[u8], pattern: &[u8], replacement: &[u8], global: bool) -> 
         out.push(line[i]);
         i += 1;
     }
-    out
+    (out, replaced)
 }
 
 fn append_replacement(out: &mut Vec<u8>, replacement: &[u8], matched: &[u8]) {
@@ -711,6 +742,50 @@ mod tests {
         let body = help_text();
         assert!(body.contains("--in-place"));
         assert!(body.contains("bug-sed@gnu.org"));
+    }
+
+    fn edit(script: &str, data: &[u8]) -> Result<Vec<u8>, String> {
+        apply_program(&parse_program(script)?, data, false)
+    }
+
+    #[test]
+    fn unsupported_scripts_are_refused() {
+        for script in [
+            "s/a.b/X/",
+            "s/^/> /",
+            "s/$/!/",
+            "s/a*/X/",
+            "s/[ab]/X/",
+            "s/\\(a\\)/X/",
+            "s/a/\\1/",
+            "s/a/\\&/",
+            "s/a/\\t/",
+            "dp",
+            "p p",
+            "q5",
+            "0d",
+        ] {
+            assert!(parse_program(script).is_err(), "{script}");
+        }
+        let args = |suffix: &str| ["sed", suffix, "p", "f"].map(str::to_string).to_vec();
+        assert!(parse_in_place(&args("-ibak_*")).is_err());
+        assert!(parse_in_place(&args("-i.bak")).is_ok());
+    }
+
+    #[test]
+    fn literal_substitutions_still_work() {
+        assert_eq!(edit("s/a\\.b/X/g", b"a.b axb a.b\n").unwrap(), b"X axb X\n");
+        assert_eq!(
+            edit("s,/,[&],p ; $d", b"a/b\nc\n").unwrap(),
+            b"a[/]b\na[/]b\n"
+        );
+        assert_eq!(edit("s/b/x\\ny/", b"abc\n").unwrap(), b"ax\nyc\n");
+    }
+
+    #[test]
+    fn a_repeated_last_line_without_newline_is_separated() {
+        assert_eq!(edit("p", b"a\nb").unwrap(), b"a\na\nb\nb");
+        assert_eq!(edit("$=", b"a\nb").unwrap(), b"a\n2\nb");
     }
 
     fn temp_dir() -> PathBuf {
