@@ -5,15 +5,11 @@
 //! input file fails, the edit stops and the original file is left unchanged.
 //! Other invocations are still a stub and exit 2.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-
-fn program_name() -> String {
-    std::env::args().next().unwrap_or_else(|| "sed".to_string())
-}
 
 fn version_text() -> &'static str {
     include_str!("version.txt")
@@ -24,20 +20,23 @@ fn help_text() -> &'static str {
 }
 
 fn main() {
-    let args: Vec<String> = std::env::args().collect();
-    let prog = program_name();
-    if args.iter().any(|a| a == "--help") {
-        print!("{}", help_text());
-        return;
-    }
-    if args.iter().any(|a| a == "--version") {
-        print!("{}", version_text());
-        return;
-    }
-    let name = std::path::Path::new(&prog)
-        .file_name()
+    let args: Vec<OsString> = std::env::args_os().collect();
+    let name = args
+        .first()
+        .and_then(|prog| Path::new(prog).file_name())
         .and_then(|s| s.to_str())
         .unwrap_or("sed");
+    if let Some(text) = info_text(&args) {
+        let mut stdout = io::stdout();
+        if let Err(e) = stdout
+            .write_all(text.as_bytes())
+            .and_then(|()| stdout.flush())
+        {
+            eprintln!("{name}: couldn't flush stdout: {}", io_message(&e));
+            std::process::exit(4);
+        }
+        return;
+    }
     if let Some(code) = run_in_place_if_requested(&args, name) {
         std::process::exit(code);
     }
@@ -48,6 +47,24 @@ fn main() {
         std::process::exit(2);
     }
     std::process::exit(2);
+}
+
+/// The text for `--help` or `--version`, unless that word is a file name after
+/// `--` or the argument of another option.
+fn info_text(args: &[OsString]) -> Option<&'static str> {
+    let mut args = args.iter().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.to_str() {
+            Some("--help") => return Some(help_text()),
+            Some("--version") => return Some(version_text()),
+            Some("--") => return None,
+            Some("-e" | "--expression" | "-f" | "--file" | "-l" | "--line-length") => {
+                args.next();
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// Metadata lookup for an already opened input file.
@@ -90,7 +107,7 @@ struct InPlaceRequest {
     files: Vec<OsString>,
 }
 
-fn run_in_place_if_requested(args: &[String], name: &str) -> Option<i32> {
+fn run_in_place_if_requested(args: &[OsString], name: &str) -> Option<i32> {
     let parsed = match parse_in_place(args) {
         Ok(None) => return None,
         Ok(Some(req)) => req,
@@ -102,7 +119,14 @@ fn run_in_place_if_requested(args: &[String], name: &str) -> Option<i32> {
     Some(execute_in_place(&parsed, name, &mut RealInputMetadata))
 }
 
-fn parse_in_place(args: &[String]) -> Result<Option<InPlaceRequest>, String> {
+fn script_text(arg: &OsStr) -> Result<String, String> {
+    match arg.to_str() {
+        Some(script) => Ok(script.to_string()),
+        None => Err("scripts that are not valid UTF-8 are not supported yet".to_string()),
+    }
+}
+
+fn parse_in_place(args: &[OsString]) -> Result<Option<InPlaceRequest>, String> {
     let mut quiet = false;
     let mut suffix: Option<OsString> = None;
     let mut in_place = false;
@@ -113,15 +137,14 @@ fn parse_in_place(args: &[String]) -> Result<Option<InPlaceRequest>, String> {
     let mut i = 1;
     while i < args.len() {
         let arg = &args[i];
-        if end_opts || !arg.starts_with('-') || arg == "-" {
-            if !saw_script_option && scripts.is_empty() {
-                scripts.push(arg.clone());
-            } else {
-                files.push(OsString::from(arg));
-            }
+        if end_opts || !arg.as_encoded_bytes().starts_with(b"-") || arg == "-" {
+            files.push(arg.clone());
             i += 1;
             continue;
         }
+        let Some(arg) = arg.to_str() else {
+            return Err("options that are not valid UTF-8 are not supported yet".to_string());
+        };
         if arg == "--" {
             end_opts = true;
             i += 1;
@@ -137,7 +160,7 @@ fn parse_in_place(args: &[String]) -> Result<Option<InPlaceRequest>, String> {
             let Some(script) = args.get(i) else {
                 return Err("option requires an argument -- 'e'".to_string());
             };
-            scripts.push(script.clone());
+            scripts.push(script_text(script)?);
             saw_script_option = true;
             i += 1;
             continue;
@@ -191,8 +214,12 @@ fn parse_in_place(args: &[String]) -> Result<Option<InPlaceRequest>, String> {
     if !in_place {
         return Ok(None);
     }
-    if scripts.is_empty() {
-        return Err("missing script".to_string());
+    // Without -e, the first argument that is not an option is the script.
+    if !saw_script_option {
+        if files.is_empty() {
+            return Err("missing script".to_string());
+        }
+        scripts.push(script_text(&files.remove(0))?);
     }
     if let Some(suffix) = suffix.as_ref().and_then(|s| s.to_str())
         && suffix.contains(['*', '/'])
@@ -732,6 +759,7 @@ fn append_replacement(out: &mut Vec<u8>, replacement: &[u8], matched: &[u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::PermissionsExt;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -774,7 +802,7 @@ mod tests {
         ] {
             assert!(parse_program(script).is_err(), "{script}");
         }
-        let args = |suffix: &str| ["sed", suffix, "p", "f"].map(str::to_string).to_vec();
+        let args = |suffix: &str| ["sed", suffix, "p", "f"].map(OsString::from);
         assert!(parse_in_place(&args("-ibak_*")).is_err());
         assert!(parse_in_place(&args("-i.bak")).is_ok());
     }
@@ -1056,17 +1084,42 @@ mod tests {
 
     #[test]
     fn parse_detects_in_place_and_ignores_other_invocations() {
-        let args = vec![
-            "sed".to_string(),
-            "-i".to_string(),
-            "s/a/b/".to_string(),
-            "file".to_string(),
-        ];
+        let args = vec!["sed".into(), "-i".into(), "s/a/b/".into(), "file".into()];
         let parsed = parse_in_place(&args).unwrap().unwrap();
         assert_eq!(parsed.scripts, vec!["s/a/b/".to_string()]);
         assert_eq!(parsed.files, vec![OsString::from("file")]);
 
-        let stub = vec!["sed".to_string(), "s/foo/bar/".to_string()];
+        let stub = vec!["sed".into(), "s/foo/bar/".into()];
         assert!(parse_in_place(&stub).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_file_name_is_not_taken_for_the_script() {
+        let parse = |args: &[&[u8]]| {
+            let args = args.iter().map(|a| OsStr::from_bytes(a).to_os_string());
+            parse_in_place(&args.collect::<Vec<_>>())
+        };
+        let before_e = parse(&[b"sed", b"-i", b"p", b"-e", b"d", b"f"])
+            .unwrap()
+            .unwrap();
+        assert_eq!(before_e.scripts, ["d"]);
+        assert_eq!(before_e.files, ["p", "f"]);
+
+        let name = b"caf\xe9";
+        let latin1 = parse(&[b"sed", b"-i", b"p", name]).unwrap().unwrap();
+        assert_eq!(latin1.files, [OsStr::from_bytes(name)]);
+        assert!(parse(&[b"sed", b"-i", b"s/\xe9/e/", b"f"]).is_err());
+        assert!(parse(&[b"sed", b"-i", b"-e", b"\xe9", b"f"]).is_err());
+        assert!(parse(&[b"sed", b"-i\xe9", b"p", b"f"]).is_err());
+        assert!(parse(&[b"sed", b"-i"]).is_err());
+    }
+
+    #[test]
+    fn help_is_only_an_option_where_an_option_can_be() {
+        let info = |args: &[&str]| info_text(&args.iter().map(OsString::from).collect::<Vec<_>>());
+        assert_eq!(info(&["sed", "-i", "--help"]), Some(help_text()));
+        assert_eq!(info(&["sed", "--version", "--help"]), Some(version_text()));
+        assert_eq!(info(&["sed", "-i", "p", "--", "--help"]), None);
+        assert_eq!(info(&["sed", "-e", "--version", "f"]), None);
     }
 }
