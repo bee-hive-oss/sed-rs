@@ -210,7 +210,7 @@ fn parse_in_place(args: &[String]) -> Result<Option<InPlaceRequest>, String> {
 fn execute_in_place(req: &InPlaceRequest, name: &str, meta: &mut dyn InputMetadata) -> i32 {
     if req.files.is_empty() {
         eprintln!("{name}: no input files");
-        return 1;
+        return 4;
     }
     let script = req.scripts.join("\n");
     let program = match parse_program(&script) {
@@ -224,7 +224,9 @@ fn execute_in_place(req: &InPlaceRequest, name: &str, meta: &mut dyn InputMetada
     for file in &req.files {
         let path = PathBuf::from(file);
         match edit_one_file(&path, &program, req.quiet, req.suffix.as_ref(), meta) {
-            Ok(()) => {}
+            Ok(false) => {}
+            // q ends the whole run: later files stay as they are.
+            Ok(true) => break,
             Err(err) => {
                 eprintln!("{name}: {err}");
                 status = err.exit_code();
@@ -268,13 +270,14 @@ impl std::fmt::Display for EditError {
     }
 }
 
+/// Returns whether the program quit.
 fn edit_one_file(
     path: &Path,
     program: &[Command],
     quiet: bool,
     suffix: Option<&OsString>,
     meta_src: &mut dyn InputMetadata,
-) -> Result<(), EditError> {
+) -> Result<bool, EditError> {
     let mut input = File::open(path).map_err(|e| {
         EditError::new(
             format!("can't read {}: {}", path.display(), io_message(&e)),
@@ -298,7 +301,7 @@ fn edit_one_file(
         return Err(EditError::new(
             format!("couldn't edit {}: not a regular file", path.display()),
             4,
-            false,
+            true,
         ));
     }
     let mut data = Vec::new();
@@ -309,7 +312,7 @@ fn edit_one_file(
             true,
         )
     })?;
-    let output =
+    let (output, quit) =
         apply_program(program, &data, quiet).map_err(|msg| EditError::new(msg, 1, true))?;
 
     let dir = path
@@ -382,7 +385,7 @@ fn edit_one_file(
             true,
         ));
     }
-    Ok(())
+    Ok(quit)
 }
 
 fn write_replacement(
@@ -617,7 +620,7 @@ fn split_records(data: &[u8]) -> Vec<(Vec<u8>, bool)> {
     lines
 }
 
-fn apply_program(program: &[Command], data: &[u8], quiet: bool) -> Result<Vec<u8>, String> {
+fn apply_program(program: &[Command], data: &[u8], quiet: bool) -> Result<(Vec<u8>, bool), String> {
     let lines = split_records(data);
     let mut out = Vec::new();
     let mut quit = false;
@@ -689,7 +692,11 @@ fn apply_program(program: &[Command], data: &[u8], quiet: bool) -> Result<Vec<u8
             break;
         }
     }
-    Ok(out)
+    // Unlike reaching the end of the input, q adds a missing final newline.
+    if quit && missing_newline {
+        out.push(b'\n');
+    }
+    Ok((out, quit))
 }
 
 fn substitute(line: &[u8], pattern: &[u8], replacement: &[u8], global: bool) -> (Vec<u8>, bool) {
@@ -745,7 +752,7 @@ mod tests {
     }
 
     fn edit(script: &str, data: &[u8]) -> Result<Vec<u8>, String> {
-        apply_program(&parse_program(script)?, data, false)
+        apply_program(&parse_program(script)?, data, false).map(|(out, _)| out)
     }
 
     #[test]
@@ -786,6 +793,40 @@ mod tests {
     fn a_repeated_last_line_without_newline_is_separated() {
         assert_eq!(edit("p", b"a\nb").unwrap(), b"a\na\nb\nb");
         assert_eq!(edit("$=", b"a\nb").unwrap(), b"a\n2\nb");
+    }
+
+    #[test]
+    fn quit_adds_a_missing_final_newline() {
+        assert_eq!(edit("$q", b"a\nb").unwrap(), b"a\nb\n");
+        assert_eq!(edit("$d;$q", b"a\nb").unwrap(), b"a\n");
+    }
+
+    #[test]
+    fn quit_and_unusable_files_leave_later_files_alone() {
+        let dir = temp_dir();
+        let run = |script: &str, names: &[&str]| {
+            fs::write(dir.join("a"), b"1\n2\n").unwrap();
+            fs::write(dir.join("b"), b"1\n2\n").unwrap();
+            let req = InPlaceRequest {
+                quiet: false,
+                suffix: None,
+                scripts: vec![script.into()],
+                files: names.iter().map(|n| dir.join(n).into()).collect(),
+            };
+            let code = execute_in_place(&req, "sed", &mut RealInputMetadata);
+            let read = |n: &str| fs::read_to_string(dir.join(n)).unwrap();
+            (code, read("a"), read("b"))
+        };
+        let text = |s: &str| s.to_string();
+        assert_eq!(run("1q", &["a", "b"]), (0, text("1\n"), text("1\n2\n")));
+        // "." is a directory, which ends the run; a missing file does not.
+        assert_eq!(
+            run("1d", &["a", ".", "b"]),
+            (4, text("2\n"), text("1\n2\n"))
+        );
+        assert_eq!(run("1d", &["a", "no", "b"]), (2, text("2\n"), text("2\n")));
+        assert_eq!(run("1d", &[]).0, 4);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     fn temp_dir() -> PathBuf {
