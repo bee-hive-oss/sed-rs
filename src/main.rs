@@ -648,19 +648,15 @@ fn address_matches(address: &Address, line_no: usize, is_last: bool) -> bool {
     }
 }
 
-fn split_records(data: &[u8]) -> Vec<(Vec<u8>, bool)> {
-    let mut lines = Vec::new();
-    let mut start = 0;
-    for (idx, b) in data.iter().enumerate() {
-        if *b == b'\n' {
-            lines.push((data[start..idx].to_vec(), true));
-            start = idx + 1;
-        }
-    }
-    if start < data.len() {
-        lines.push((data[start..].to_vec(), false));
-    }
-    lines
+/// Yields each line without its newline, whether it had one, and whether it is
+/// the last. Copying short lines up front would take over 30 times their size.
+fn split_records(data: &[u8]) -> impl Iterator<Item = (&[u8], bool, bool)> {
+    let mut seen = 0;
+    data.split_inclusive(|b| *b == b'\n').map(move |record| {
+        seen += record.len();
+        let line = record.strip_suffix(b"\n");
+        (line.unwrap_or(record), line.is_some(), seen == data.len())
+    })
 }
 
 fn apply_program(program: &[Command], data: &[u8], quiet: bool) -> Result<(Vec<u8>, bool), String> {
@@ -679,19 +675,18 @@ fn apply_program(program: &[Command], data: &[u8], quiet: bool) -> Result<(Vec<u
         }
         missing_newline = !newline;
     };
-    for (idx, (line, had_nl)) in lines.iter().enumerate() {
+    for (idx, (line, had_nl, is_last)) in lines.enumerate() {
         if quit {
             break;
         }
         let line_no = idx + 1;
-        let is_last = idx + 1 == lines.len();
-        let mut pattern = line.clone();
+        let mut pattern = line.to_vec();
         let mut deleted = false;
         for cmd in program {
             match cmd {
                 Command::Print(addr) => {
                     if address_matches(addr, line_no, is_last) {
-                        print_line(&mut out, &pattern, *had_nl);
+                        print_line(&mut out, &pattern, had_nl);
                     }
                 }
                 Command::Delete(addr) => {
@@ -722,14 +717,14 @@ fn apply_program(program: &[Command], data: &[u8], quiet: bool) -> Result<(Vec<u
                         let replaced;
                         (pattern, replaced) = substitute(&pattern, pat, replacement, *global);
                         if *print && replaced {
-                            print_line(&mut out, &pattern, *had_nl);
+                            print_line(&mut out, &pattern, had_nl);
                         }
                     }
                 }
             }
         }
         if !deleted && !quiet {
-            print_line(&mut out, &pattern, *had_nl);
+            print_line(&mut out, &pattern, had_nl);
         }
         if quit {
             break;
@@ -855,6 +850,21 @@ mod tests {
         assert_eq!(edit("s|a\\/b|X|", b"a/b\n").unwrap(), b"X\n");
         assert_eq!(edit("s/a\\-b/\\\"q\\\"/", b"a-b\n").unwrap(), b"\"q\"\n");
         assert_eq!(edit("s/a/x\\\ny/", b"a\n").unwrap(), b"x\ny\n");
+    }
+
+    #[test]
+    fn lines_are_split_with_their_newline_and_last_flags() {
+        let split = |data| split_records(data).collect::<Vec<_>>();
+        assert_eq!(split(b""), []);
+        assert_eq!(
+            split(b"a\n\nb"),
+            [
+                (&b"a"[..], true, false),
+                (b"", true, false),
+                (b"b", false, true)
+            ]
+        );
+        assert_eq!(split(b"\n"), [(&b""[..], true, true)]);
     }
 
     #[test]
