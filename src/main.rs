@@ -239,8 +239,9 @@ fn execute_in_place(req: &InPlaceRequest, name: &str, meta: &mut dyn InputMetada
         eprintln!("{name}: no input files");
         return 4;
     }
-    let script = req.scripts.join("\n");
-    let program = match parse_program(&script) {
+    // One -e at a time: an `s` command cannot go on in the next one.
+    let parsed: Result<Vec<_>, _> = req.scripts.iter().map(|s| parse_program(s)).collect();
+    let program = match parsed.map(|parts| parts.concat()) {
         Ok(p) => p,
         Err(msg) => {
             eprintln!("{name}: {msg}");
@@ -836,6 +837,20 @@ mod tests {
         assert_eq!(edit("s.a.x\\.y.", b"a\n").unwrap(), b"x.y\n");
         assert_eq!(edit("s&a\\&b&X&", b"a&b\n").unwrap(), b"X\n");
         assert_eq!(edit("s|a\\|b|X|", b"a|b\n").unwrap(), b"X\n");
+    }
+
+    #[test]
+    fn a_command_does_not_go_on_in_the_next_expression() {
+        let file = temp_dir().join("f");
+        fs::write(&file, "1\n").unwrap();
+        let req = InPlaceRequest {
+            quiet: false,
+            suffix: None,
+            scripts: vec!["s/1/X\\".into(), "Y/".into()],
+            files: vec![file.clone().into()],
+        };
+        assert_eq!(execute_in_place(&req, "sed", &mut RealInputMetadata), 1);
+        assert_eq!(fs::read(&file).unwrap(), b"1\n");
     }
 
     #[test]
