@@ -554,14 +554,23 @@ fn parse_substitute(bytes: &[u8], i: &mut usize, address: Address) -> Result<Com
     *i += 1;
     // Matching is literal so far. Refuse what needs a regular expression, so
     // -i does not report success for an edit it did not make.
-    let pattern = read_until_delim(bytes, i, delim, b".*[^$", b".*[]^$\\n")?;
-    let replacement = read_until_delim(bytes, i, delim, b"", b"\\n")?;
+    let pattern = read_until_delim(bytes, i, delim, b".*[^$", b"+?|(){}<>'`")?;
+    let replacement = read_until_delim(bytes, i, delim, b"", b"&")?;
+    if delim == b'&' && replacement.contains(&b'&') {
+        return Err("unsupported escape '\\&' in 's'".to_string());
+    }
     let mut global = false;
     let mut print = false;
     while *i < bytes.len() {
         match bytes[*i] {
-            b'g' => global = true,
-            b'p' => print = true,
+            b'g' if !global => global = true,
+            b'p' if !print => print = true,
+            flag @ (b'g' | b'p') => {
+                return Err(format!(
+                    "multiple '{}' options to 's' command",
+                    flag as char
+                ));
+            }
             b';' | b'\n' => break,
             b' ' | b'\t' => {}
             other => return Err(format!("unknown option to 's': {}", other as char)),
@@ -580,8 +589,9 @@ fn parse_substitute(bytes: &[u8], i: &mut usize, address: Address) -> Result<Com
     })
 }
 
-/// Read up to `delim`. A plain byte in `special`, or an escape that is not in
-/// `escapes`, has a meaning this port does not support yet.
+/// Read up to `delim`. A plain byte in `special`, an escaped byte in `escapes`,
+/// and an escaped letter or digit have a meaning this port does not support yet.
+/// As the delimiter, a `special` byte keeps that meaning even when it is escaped.
 fn read_until_delim(
     bytes: &[u8],
     i: &mut usize,
@@ -593,6 +603,9 @@ fn read_until_delim(
     while *i < bytes.len() {
         let b = bytes[*i];
         *i += 1;
+        if b == b'\n' {
+            break;
+        }
         if b == delim {
             return Ok(out);
         }
@@ -602,9 +615,12 @@ fn read_until_delim(
             }
             let next = bytes[*i];
             *i += 1;
-            if next == delim {
+            if next == delim && !special.contains(&next) {
                 out.push(delim);
-            } else if !escapes.contains(&next) {
+            } else if next == delim
+                || (next.is_ascii_alphanumeric() && next != b'n')
+                || escapes.contains(&next)
+            {
                 return Err(format!("unsupported escape '\\{}' in 's'", next as char));
             } else if next == b'n' {
                 out.push(b'\n');
@@ -808,6 +824,26 @@ mod tests {
     }
 
     #[test]
+    fn substitutions_that_gnu_sed_reads_differently_are_refused() {
+        for script in [
+            "s/a/b/gg",
+            "s/a/b/pgp",
+            "s/a\nb/X/",
+            "s/a/b\nc/",
+            "s\na\nb\n",
+            "s.a\\.b.X.",
+            "s*a\\*b*X*",
+            "s&a&\\&&",
+        ] {
+            assert!(parse_program(script).is_err(), "{script}");
+        }
+        assert_eq!(edit("s/a/b/gp", b"aa\n").unwrap(), b"bb\nbb\n");
+        assert_eq!(edit("s.a.x\\.y.", b"a\n").unwrap(), b"x.y\n");
+        assert_eq!(edit("s&a\\&b&X&", b"a&b\n").unwrap(), b"X\n");
+        assert_eq!(edit("s|a\\|b|X|", b"a|b\n").unwrap(), b"X\n");
+    }
+
+    #[test]
     fn literal_substitutions_still_work() {
         assert_eq!(edit("s/a\\.b/X/g", b"a.b axb a.b\n").unwrap(), b"X axb X\n");
         assert_eq!(
@@ -815,6 +851,10 @@ mod tests {
             b"a[/]b\na[/]b\n"
         );
         assert_eq!(edit("s/b/x\\ny/", b"abc\n").unwrap(), b"ax\nyc\n");
+        // An escaped punctuation byte stands for itself.
+        assert_eq!(edit("s|a\\/b|X|", b"a/b\n").unwrap(), b"X\n");
+        assert_eq!(edit("s/a\\-b/\\\"q\\\"/", b"a-b\n").unwrap(), b"\"q\"\n");
+        assert_eq!(edit("s/a/x\\\ny/", b"a\n").unwrap(), b"x\ny\n");
     }
 
     #[test]
