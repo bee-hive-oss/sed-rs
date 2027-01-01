@@ -4,7 +4,7 @@
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
 [![2/74](https://img.shields.io/badge/official_suite-2%2F74-yellow)](SCOREBOARD.md)
 
-Part of [Bee Hive OSS](https://beehive-oss.pages.dev).
+Part of [Bee Hive OSS](https://beehiveoss.org).
 
 sed-rs is a faithful Rust port of GNU sed 4.10. The current official-suite score is 2/74. The full history is in [SCOREBOARD.md](SCOREBOARD.md).
 
